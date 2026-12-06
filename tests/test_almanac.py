@@ -21,6 +21,7 @@ import datetime
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -34,6 +35,12 @@ import numpy
 import pytest
 
 import skyfield.api
+import skyfield.constants
+import skyfield.framelib
+import skyfield.keplerlib
+import skyfield.nutationlib
+import skyfield.positionlib
+import skyfield.timelib
 import urllib.error
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -2534,6 +2541,72 @@ class TestCometBinder:
             assert second is not None
             assert abs(second - first) > 60
 
+    def test_one_element_lookup_per_tag(self, comet_sky, monkeypatch):
+        """A tag's cache keys, orbit and magnitude parameters all come from
+        ONE lookup of the comet's elements, so a file refresh in the middle
+        of an evaluation cannot mix two files."""
+        calls: List[int] = [0]
+        original = comet_sky.comet_elements
+
+        def counting(name):
+            calls[0] += 1
+            return original(name)
+
+        monkeypatch.setattr(comet_sky, 'comet_elements', counting)
+        with saved_almanacs():
+            assert wxskyfield.register_almanac(comet_sky)
+            alm = weewx.almanac.Almanac(TIME_TS + 3 * 86400 + 77, LATITUDE, LONGITUDE,
+                                        altitude=ALTITUDE_M,
+                                        formatter=weewx.units.get_default_formatter())
+            for attr in ('mag', 'alt', 'earth_distance', 'g_ra', 'constellation'):
+                clear_position_pools()
+                calls[0] = 0
+                getattr(alm.hale_bopp, attr)
+                assert calls[0] == 1, attr
+
+    def test_designation_is_part_of_the_cache_name(self, tmp_path):
+        """The pools outlive a weewxd reload: a tag name pointed at another
+        comet, same file, same mtime, must not be served the old comet's
+        positions or events."""
+        shutil.copy(os.path.join(SAT_DATA_DIR, wxskyfield.COMET_FILE),
+                    str(tmp_path / wxskyfield.COMET_FILE))
+        answers = []
+        for designation in ('1P', 'C/1995 O1'):
+            s = wxskyfield.Sky(os.path.join(REPO_ROOT, 'bin', 'user'),
+                               comets={'mycomet': designation}, comet_dir=str(tmp_path))
+            with saved_almanacs():
+                assert wxskyfield.register_almanac(s)
+                alm = weewx.almanac.Almanac(TIME_TS, LATITUDE, LONGITUDE,
+                                            altitude=ALTITUDE_M,
+                                            formatter=weewx.units.get_default_formatter())
+                answers.append((alm.mycomet.alt, alm.mycomet.earth_distance,
+                                alm.mycomet.transit.raw))
+        assert all(a != b for a, b in zip(*answers))
+
+    def test_element_refresh_moves_every_position(self, tmp_path):
+        """A refresh moves alt, earth_distance and mag at once, not only
+        the day-cached rise: the shared observations are keyed by the
+        file's mtime, and the new orbit brings its own step anchors."""
+        shutil.copy(os.path.join(SAT_DATA_DIR, wxskyfield.COMET_FILE),
+                    str(tmp_path / wxskyfield.COMET_FILE))
+        s = wxskyfield.Sky(os.path.join(REPO_ROOT, 'bin', 'user'),
+                           comets={'halley': '1P'}, comet_dir=str(tmp_path))
+        with saved_almanacs():
+            assert wxskyfield.register_almanac(s)
+            alm = weewx.almanac.Almanac(TIME_TS, LATITUDE, LONGITUDE,
+                                        altitude=ALTITUDE_M,
+                                        formatter=weewx.units.get_default_formatter())
+            before = (alm.halley.alt, alm.halley.earth_distance, alm.halley.mag)
+            lines = read_comet_file().splitlines(keepends=True)
+            assert lines[0][102:158].startswith('1P/')
+            lines[0] = lines[0][:61] + '149.3098' + lines[0][69:]
+            with open(str(tmp_path / wxskyfield.COMET_FILE), 'w') as f:
+                f.writelines(lines)
+            os.utime(str(tmp_path / wxskyfield.COMET_FILE),
+                     (time.time() + 10, time.time() + 10))
+            after = (alm.halley.alt, alm.halley.earth_distance, alm.halley.mag)
+            assert all(a != b for a, b in zip(before, after))
+
     def test_pyephem_never_serves_a_comet(self, almanac):
         """The fence: attributes outside the comet surface raise a clean
         per-tag AttributeError even with PyEphem installed -- PyEphem has
@@ -2548,6 +2621,329 @@ class TestCometBinder:
         assert skyfield_only_almanac.halley.mag == pytest.approx(25.64, abs=0.05)
         with pytest.raises(AttributeError):
             skyfield_only_almanac.halley.next_pass
+
+
+# The C/2024 S1 (ATLAS) row of the MPC's CometEls.txt of 2026-12-05: a
+# sungrazer, q = 0.0079 AU, the smallest step grid in that file.
+SUNGRAZER_ROW = ('    CK24S010  2024 10 28.1808  0.007928  0.999904   70.2901  348.5845'
+                 '  142.3026  20261205  12.6  4.0  C/2024 S1 (ATLAS)'
+                 '                                        MPEC 2026-R26')
+
+
+def clear_position_pools() -> None:
+    """Empty every module-level result pool: the suite shares them, and
+    nearly every test asks about TIME_TS from Palo Alto."""
+    wxskyfield._DAY_CACHE.clear()
+    wxskyfield._POS_CACHE.clear()
+    wxskyfield._OBS_CACHE.clear()
+
+
+@contextlib.contextmanager
+def counting_observes():
+    """Count every Skyfield observe() made inside the block."""
+    target_cls = skyfield.positionlib.Barycentric
+    original = target_cls.observe
+    calls: List[int] = [0]
+
+    def observe(self, body):
+        calls[0] += 1
+        return original(self, body)
+
+    target_cls.observe = observe
+    try:
+        yield calls
+    finally:
+        target_cls.observe = original
+
+
+class TestSharedObservations:
+    """One Skyfield observation per body, instant and kind (topocentric
+    apparent, geocentric astrometric and its apparent, heliocentric),
+    shared by every attribute that needs it.  loopdata asks az, alt,
+    earth_distance and mag of a body every two-second packet; each used
+    to observe the body afresh -- five observes per comet per packet."""
+
+    ATTRS = ('az', 'alt', 'ra', 'dec', 'ha', 'a_ra', 'a_dec', 'g_ra', 'g_dec',
+             'elong', 'hlong', 'hlat', 'earth_distance', 'sun_distance',
+             'distance', 'distance_from_sun', 'mag', 'phase', 'constellation')
+
+    @staticmethod
+    def make_almanac(time_ts, lat=LATITUDE, lon=LONGITUDE, **kwargs):
+        return weewx.almanac.Almanac(time_ts, lat, lon, altitude=ALTITUDE_M,
+                                     formatter=weewx.units.get_default_formatter(),
+                                     **kwargs)
+
+    @pytest.mark.parametrize('body', ['mars', 'halley'])
+    def test_one_observation_per_kind(self, sky, body):
+        """Every attribute above, asked of one body at one instant, makes
+        four observes in all: topocentric, geocentric, heliocentric, and
+        the sun's geocentric for elong (the geocentric apparent is the
+        geocentric observe's .apparent(), not an observe)."""
+        with saved_almanacs():
+            assert wxskyfield.register_almanac(sky)
+            alm = self.make_almanac(TIME_TS + 7 * 86400 + 1234)
+            clear_position_pools()
+            binder = getattr(alm, body)
+            with counting_observes() as calls:
+                for attr in self.ATTRS:
+                    getattr(binder, attr)
+                getattr(binder, 'parallactic_angle')
+            assert calls[0] == 4
+
+    @pytest.mark.parametrize('body', ['sun', 'moon', 'mars', 'jupiter', 'pluto', 'halley'])
+    def test_values_are_the_fresh_chains(self, sky, body):
+        """Each attribute equals, exactly, the Skyfield chain that computed
+        it before the observations were shared, whatever order the
+        attributes are asked in."""
+        with saved_almanacs():
+            assert wxskyfield.register_almanac(sky)
+            alm = self.make_almanac(TIME_TS, temperature=21.0, pressure=1003.0)
+            almanac_type = weewx.almanac.almanacs[0]
+            _, observer = almanac_type.location(alm)
+            t = almanac_type.skyfield_time(alm.time_ts)
+            orb = getattr(alm, body).target_body()
+            topo = observer.at(t).observe(orb).apparent()
+            geo = sky.earth.at(t).observe(orb)
+            helio = sky.sun.at(t).observe(sky.earth if body == 'sun' else orb)
+            alt, az, _ = topo.altaz(temperature_C=21.0, pressure_mbar=1003.0)
+            ra, dec, _ = topo.radec('date')
+            a_ra, a_dec, distance = geo.radec()
+            g_ra, g_dec, _ = geo.apparent().radec('date')
+            ha, _, _ = topo.hadec()
+            hlat, hlon, _ = helio.frame_latlon(skyfield.framelib.ecliptic_frame)
+            expected = {
+                'alt': alt.degrees, 'az': az.degrees,
+                'ra': ra._degrees, 'dec': dec.degrees,
+                'a_ra': a_ra._degrees, 'a_dec': a_dec.degrees,
+                'g_ra': g_ra._degrees, 'g_dec': g_dec.degrees,
+                'ha': ha._degrees, 'hlong': hlon.degrees, 'hlat': hlat.degrees,
+                'earth_distance': distance.au,
+                'elong': geo.separation_from(sky.earth.at(t).observe(sky.sun)).degrees,
+            }
+            if body != 'sun':
+                expected['sun_distance'] = sky.sun.at(t).observe(orb).radec()[2].au
+                expected['phase'] = 100.0 * geo.apparent().fraction_illuminated(sky.sun)
+            if body not in ('halley', 'pluto'):
+                expected['size'] = math.degrees(2.0 * math.asin(
+                    wxskyfield.BODY_RADIUS_KM[body] / topo.distance().km)) * 3600.0
+            for order in (sorted(expected), sorted(expected, reverse=True)):
+                clear_position_pools()
+                binder = getattr(alm, body)
+                for attr in order:
+                    assert getattr(binder, attr) == expected[attr], (body, attr)
+
+    def test_sun_heliocentric_targets_stay_apart(self, sky):
+        """The sun's hlong is EARTH's heliocentric longitude (XEphem), its
+        sun_distance the sun's own (0.0): two different heliocentric
+        observations, in either order."""
+        with saved_almanacs():
+            assert wxskyfield.register_almanac(sky)
+            alm = self.make_almanac(TIME_TS)
+            clear_position_pools()
+            hlong, sun_distance = alm.sun.hlong, alm.sun.sun_distance
+            clear_position_pools()
+            assert alm.sun.sun_distance == sun_distance == 0.0
+            assert alm.sun.hlong == hlong
+            assert 0.0 <= hlong < 360.0
+
+    def test_two_places_one_instant(self, sky):
+        """The topocentric observation is keyed by place: Palo Alto's and
+        Sydney's at the same instant each equal a fresh computation, and
+        differ from each other."""
+        with saved_almanacs():
+            assert wxskyfield.register_almanac(sky)
+            almanac_type = weewx.almanac.almanacs[0]
+            clear_position_pools()
+            seen = {}
+            for lat, lon in ((LATITUDE, LONGITUDE), (-33.8688, 151.2093)):
+                alm = self.make_almanac(TIME_TS, lat=lat, lon=lon)
+                _, observer = almanac_type.location(alm)
+                t = almanac_type.skyfield_time(alm.time_ts)
+                topo = observer.at(t).observe(sky.moon).apparent()
+                alt, az, _ = topo.altaz(temperature_C=alm.temperature,
+                                        pressure_mbar=alm.pressure)
+                ra, _, _ = topo.radec('date')
+                got = (alm.moon.alt, alm.moon.az, alm.moon.ra)
+                assert got == (alt.degrees, az.degrees, ra._degrees)
+                seen[lat] = got
+            first, second = seen.values()
+            assert all(a != b for a, b in zip(first, second))
+
+    def test_refraction_reuses_the_observation(self, sky):
+        """Temperature and pressure move alt (refraction is applied by
+        altaz() on the shared observation) without a second observe."""
+        with saved_almanacs():
+            assert wxskyfield.register_almanac(sky)
+            clear_position_pools()
+            cold = self.make_almanac(TIME_TS, temperature=-20.0, pressure=1030.0)
+            warm = self.make_almanac(TIME_TS, temperature=35.0, pressure=990.0)
+            cold_alt = cold.moon.alt
+            with counting_observes() as calls:
+                warm_alt = warm.moon.alt
+            assert calls[0] == 0
+            assert warm_alt != cold_alt
+
+    def test_binder_public_names_are_pinned(self):
+        """__getattr__ serves a tag only for names the binder does NOT
+        have, so every public method or attribute shadows the tag of that
+        name.  Helpers stay private; a new public name must be a
+        deliberate addition to this list."""
+        public = {n for n in dir(wxskyfield.SkyfieldAlmanacBinder) if not n.startswith('_')}
+        assert public == {
+            'FLOAT_ANGLES', 'VALUE_HELPER_ANGLES', 'angular_radius_radians',
+            'apparent_radius_degrees', 'cache_name', 'circumpolar_neverup',
+            'compute_angle', 'constellation_lookup', 'find_rise_set', 'find_transit',
+            'geocentric_radec_degrees', 'horizon_degrees', 'jupiter_cml', 'magnitude',
+            'moon_libration', 'pyephem_fallback', 'refraction_degrees',
+            'saturn_ring_tilt', 'start_of_day_ts', 'target_body', 'visible',
+            'visible_change'}
+
+    def test_pool_overflow_recomputes_the_same(self, sky, monkeypatch):
+        with saved_almanacs():
+            assert wxskyfield.register_almanac(sky)
+            alm = self.make_almanac(TIME_TS)
+            clear_position_pools()
+            def values():
+                # A ValueHelper compares by identity; its raw value is the
+                # number.
+                return [getattr(getattr(alm.mars, attr), 'raw', getattr(alm.mars, attr))
+                        for attr in self.ATTRS]
+            expected = values()
+            monkeypatch.setattr(wxskyfield, '_OBS_CACHE_CAP', 2)
+            clear_position_pools()
+            assert values() == expected
+            assert len(wxskyfield._OBS_CACHE) <= 2
+
+
+def fresh_orbit(sky, row):
+    """A new CometOrbit for the row, with no anchors yet."""
+    return sky._comet_vector(row).vector_functions[-1]
+
+
+def comet_row(sky_or_line, designation=None):
+    if designation is None:
+        return wxskyfield.parse_comet_row(sky_or_line)
+    rows, _ = wxskyfield.comet_rows(read_comet_file().encode())
+    return {r.designation_key: r for r in rows}[designation]
+
+
+class TestCometStep:
+    """A comet's position at one instant is a third-order step from the
+    exact state at the nearest grid instant: under COMET_STEP_ERROR_M
+    from Skyfield's propagate(), which costs about 7 ms a call and runs
+    three or four times per observe."""
+
+    @staticmethod
+    def exact(orbit, tt):
+        """The reference: one SCALAR exact call per instant.  Never one
+        array call: Skyfield 1.55's propagate() returns wrong positions
+        for an array that holds a time within seconds after perihelion
+        together with later times; scalar calls are always right."""
+        return orbit._exact(orbit.epoch.ts.tt_jd(tt))[0]
+
+    def test_grid_spacing(self, comet_sky):
+        halley = fresh_orbit(comet_sky, comet_row(comet_sky, '1P'))
+        assert halley._step_days * 86400 == wxskyfield.COMET_STEP_MAX_SECS
+        sungrazer = fresh_orbit(comet_sky, comet_row(SUNGRAZER_ROW))
+        assert sungrazer._step_days * 86400 == 16.0
+        # A radial state has no angular momentum: no grid, exact always.
+        assert wxskyfield.comet_step_seconds([1.0, 0.0, 0.0], [0.01, 0.0, 0.0],
+                                             2.9e-4) is None
+        # A perihelion far inside the sun would need a grid under a second.
+        assert wxskyfield.comet_step_seconds([1e-7, 0.0, 0.0], [0.0, 40.0, 0.0],
+                                             2.9e-4) is None
+        # A state so far out that q ** 3 overflows: exact propagation, not
+        # an orbit that cannot be built.
+        assert wxskyfield.comet_step_seconds([1e110, 0.0, 0.0], [0.0, 1.0, 0.0],
+                                             2.9e-4) is None
+
+    @pytest.mark.parametrize('designation', ['1P', 'C/1995 O1', '220P', 'sungrazer'])
+    def test_step_within_a_meter(self, comet_sky, designation):
+        """Across whole cells -- to just inside +-G/2, the farthest a time
+        can be from its anchor -- at perihelion, three days after, and at
+        TIME_TS.  At perihelion Halley's error without the jerk term is
+        about 2 m, so this fails if the step loses a term."""
+        row = comet_row(SUNGRAZER_ROW) if designation == 'sungrazer' else \
+            comet_row(comet_sky, designation)
+        orbit = fresh_orbit(comet_sky, row)
+        step = orbit._step_days
+        ts = comet_sky.ts
+        worst = 0.0
+        for center in (orbit.epoch.tt, orbit.epoch.tt + 3.0,
+                       ts.from_datetime(datetime.datetime.fromtimestamp(
+                           TIME_TS, datetime.timezone.utc)).tt):
+            anchor = round(center / step) * step
+            for fraction in (-0.4999, -0.25, 0.0, 0.25, 0.4999):
+                tt = anchor + fraction * step
+                stepped = orbit._at(ts.tt_jd(tt))[0]
+                error = numpy.sqrt(((stepped - self.exact(orbit, tt)) ** 2).sum())
+                worst = max(worst, float(error) * skyfield.constants.AU_M)
+        assert worst < wxskyfield.COMET_STEP_ERROR_M
+
+    def test_value_independent_of_call_order(self, comet_sky):
+        """The anchor is the grid instant nearest the request, so two
+        instants in one cell get the same floats whichever is asked first
+        (each order on an orbit with no anchors yet)."""
+        row = comet_row(comet_sky, '1P')
+        probe = fresh_orbit(comet_sky, row)
+        step = probe._step_days
+        base = round(probe.epoch.tt / step) * step
+        first, second = base - 0.3 * step, base + 0.2 * step
+        ts = comet_sky.ts
+        a = fresh_orbit(comet_sky, row)
+        a1, a2 = a._at(ts.tt_jd(first))[0], a._at(ts.tt_jd(second))[0]
+        b = fresh_orbit(comet_sky, row)
+        b2, b1 = b._at(ts.tt_jd(second))[0], b._at(ts.tt_jd(first))[0]
+        assert (a1 == b1).all() and (a2 == b2).all()
+
+    def test_one_propagate_per_cell(self, comet_sky, monkeypatch):
+        orbit = fresh_orbit(comet_sky, comet_row(comet_sky, 'C/1995 O1'))
+        calls: List[int] = [0]
+        original = skyfield.keplerlib.propagate
+
+        def counting(*args, **kwargs):
+            calls[0] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(skyfield.keplerlib, 'propagate', counting)
+        ts = comet_sky.ts
+        step = orbit._step_days
+        base = round(2461000.5 / step) * step
+        for n in range(100):
+            orbit._at(ts.tt_jd(base + (n / 100.0 - 0.495) * step))
+        assert calls[0] == 1
+        orbit._at(ts.tt_jd(numpy.array([base, base + 0.1])))
+        orbit._at(ts.tt_jd(numpy.array([base])))
+        assert calls[0] == 3
+
+    def test_anchors_are_capped(self, comet_sky):
+        orbit = fresh_orbit(comet_sky, comet_row(comet_sky, '1P'))
+        ts = comet_sky.ts
+        step = orbit._step_days
+        for n in range(wxskyfield.COMET_STEP_ANCHORS + 5):
+            orbit._at(ts.tt_jd(2461000.5 + n * step))
+        assert len(orbit._anchors) <= wxskyfield.COMET_STEP_ANCHORS
+
+    def test_shape_repair_covers_both_paths(self, comet_sky, monkeypatch):
+        """Skyfield through 1.50 squeezed propagate()'s output, so a
+        one-element time array came back (3,); CometOrbit's repair must
+        cover the array path and the step's anchors.  Simulated here on
+        any Skyfield by squeezing propagate()'s answer."""
+        original = skyfield.keplerlib.propagate
+
+        def squeezing(*args, **kwargs):
+            position, velocity = original(*args, **kwargs)
+            return position.squeeze(), velocity.squeeze()
+
+        monkeypatch.setattr(skyfield.keplerlib, 'propagate', squeezing)
+        row = comet_row(comet_sky, '1P')
+        vector = comet_sky._comet_vector(row)
+        orbit = vector.vector_functions[-1]
+        ts = comet_sky.ts
+        t = ts.tt_jd(numpy.array([2461000.5]))
+        assert orbit._at(t)[0].shape == (3, 1)
+        assert comet_sky.earth.at(t).observe(vector).position.au.shape == (3, 1)
+        assert orbit._at(ts.tt_jd(2461000.5))[0].shape == (3,)
 
 
 class FakeResponse:
@@ -4160,6 +4556,38 @@ class TestVisibleWindow:
         assert wxskyfield.sun_never_dark(sun_rise, sun_set, 960) is False
         dip = wxskyfield.SAT_SUN_RATE_DEGREES_PER_MIN * 960 / 120.0
         assert min(float(a) for a in alts[lo:hi + 1]) >= min(sun_rise, sun_set) - dip
+
+
+class TestPassSearchNutation:
+    """The pass search's samples use IAU 2000B nutation, as Skyfield's own
+    almanac searches do: the full 2000A series was two thirds of a cold
+    search.  A satellite's alt/az does not depend on the model; the
+    window ends are checked against a 2000A oracle by
+    TestVisibleWindow.test_every_window_end_is_its_crossing."""
+
+    def test_no_full_nutation_in_a_cold_search(self, almanac, monkeypatch):
+        full: List[int] = [0]
+        light: List[int] = [0]
+        original_full = skyfield.timelib.iau2000a_radians
+        original_light = skyfield.nutationlib.iau2000b
+
+        def counting_full(*args, **kwargs):
+            full[0] += 1
+            return original_full(*args, **kwargs)
+
+        def counting_light(*args, **kwargs):
+            light[0] += 1
+            return original_light(*args, **kwargs)
+
+        monkeypatch.setattr(skyfield.timelib, 'iau2000a_radians', counting_full)
+        monkeypatch.setattr(skyfield.nutationlib, 'iau2000b', counting_light)
+        # The sky fixture is session-wide: a warm pass cache would answer
+        # without searching.
+        wxskyfield._DAY_CACHE.clear()
+        sat_pass = almanac.iss.next_visible_pass
+        assert sat_pass.visible_start.raw is not None
+        assert light[0] > 0
+        assert full[0] == 0
 
 
 class TestSatelliteStale:

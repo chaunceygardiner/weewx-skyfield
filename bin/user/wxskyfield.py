@@ -49,6 +49,7 @@ import skyfield.constants
 import skyfield.data.spice
 import skyfield.keplerlib
 import skyfield.magnitudelib
+import skyfield.nutationlib
 import skyfield.searchlib
 import skyfield.timelib
 import weeutil.weeutil
@@ -1084,10 +1085,80 @@ if _KEPLER_ORBIT is object:
                 % (skyfield.VERSION[0], skyfield.VERSION[1]))
 
 
-class CometOrbit(_KEPLER_ORBIT):
-    """A comet's two-body orbit, with the one-time-array shape repaired.
+# A comet's position at one instant is stepped from an exact two-body
+# state on a fixed grid instead of being propagated afresh: Skyfield's
+# propagate() bisects to machine precision whatever the step, about 7 ms
+# on a Raspberry Pi 5, and observing a comet runs it three or four times
+# (the light-time iterations).  The grid spacing is chosen per comet so
+# the step's error stays under COMET_STEP_ERROR_M everywhere on the orbit
+# (comet_step_seconds); COMET_STEP_MAX_SECS caps it.  Each orbit keeps at
+# most COMET_STEP_ANCHORS exact states, cleared when full.
+COMET_STEP_ERROR_M = 1.0
+COMET_STEP_MAX_SECS = 2048.0
+COMET_STEP_ANCHORS = 64
 
-    Through Skyfield 1.50, keplerlib.propagate() ended in squeeze(), which
+
+def comet_step_seconds(position_au: Any, velocity_au_per_d: Any,
+                       mu_au3_d2: float) -> Optional[float]:
+    """The grid spacing, in seconds, for stepping this orbit: the largest
+    power of two whose half keeps the step's error under
+    COMET_STEP_ERROR_M, capped at COMET_STEP_MAX_SECS; None when that
+    would be under a second (the orbit is then propagated exactly at
+    every call) or the state is degenerate.
+
+    The step is the f-and-g series truncated after dt^3.  Its error is led
+    by (f4 r + g4 v) dt^4, f4 = u (3P - 15 s^2 + u) / 24, g4 = u s / 4,
+    with u = mu / r^3, s = (r . v) / r^2 and P = v^2 / r^2 - u.  Every
+    one of u and v / r is largest at perihelion, |s| <= v / r and |P| <=
+    v^2 / r^2 + u, so with q and vq the perihelion distance and speed,
+
+        |error| <= B dt^4,  B = u (18 vq^2 / q^2 + 4u) q / 24 + u vq^2 / (4q)
+
+    over the whole orbit, u = mu / q^3.  q and vq come from the state's
+    angular momentum h and eccentricity e (q = h^2 / (mu (1 + e)),
+    vq = h / q), so the state may be taken anywhere on the orbit.
+    Measured against propagate() for all 979 comets in the MPC file of
+    2026-12-05, densely around perihelion: the error is about 8% of B
+    (dt/2)^4, worst 4.6 cm."""
+    try:
+        r = numpy.asarray(position_au, dtype=float).reshape(3)
+        v = numpy.asarray(velocity_au_per_d, dtype=float).reshape(3)
+        mu = float(mu_au3_d2)
+        hvec = numpy.cross(r, v)
+        h = float(numpy.sqrt(hvec @ hvec))
+        evec = numpy.cross(v, hvec) / mu - r / float(numpy.sqrt(r @ r))
+        e = float(numpy.sqrt(evec @ evec))
+        q = h * h / (mu * (1.0 + e))
+        vq = h / q
+        u = mu / q ** 3
+        bound = u * (18.0 * vq * vq / (q * q) + 4.0 * u) * q / 24.0 + u * vq * vq / (4.0 * q)
+        epsilon = COMET_STEP_ERROR_M / skyfield.constants.AU_M
+        seconds = 2.0 * (epsilon / bound) ** 0.25 * 86400.0
+    except (ValueError, ZeroDivisionError, FloatingPointError, OverflowError):
+        return None
+    if not math.isfinite(seconds) or seconds < 1.0:
+        return None
+    if seconds >= COMET_STEP_MAX_SECS:
+        return COMET_STEP_MAX_SECS
+    return 2.0 ** math.floor(math.log2(seconds))
+
+
+class CometOrbit(_KEPLER_ORBIT):
+    """A comet's two-body orbit, with the one-time-array shape repaired
+    and positions at a single instant stepped from exact grid states.
+
+    THE STEP.  For a scalar time, the position is a third-order Taylor
+    step (the f-and-g series to dt^3) from the exact state at the nearest
+    instant of a fixed grid, COMET_STEP spacing from comet_step_seconds:
+    at most a meter from propagate()'s answer, at a fraction of its cost.
+    The anchor depends only on the time, so the value does too, whatever
+    was asked before and from whichever thread.  A time ARRAY is always
+    propagated exactly: rise, set and transit searches pass arrays, and
+    pay what they always paid.  Only the comet's heliocentric vector is
+    stepped; light time, aberration, deflection and the observer are
+    computed afresh by the caller every time.
+
+    THE SHAPE.  Through Skyfield 1.50, keplerlib.propagate() ended in squeeze(), which
     drops EVERY length-one axis -- so a position asked for at a time array
     of length one came back shaped (3,) instead of (3, 1).  The comet body
     is `sun + orbit`, and skyfield sums a VectorSum's terms IN PLACE, so
@@ -1102,17 +1173,56 @@ class CometOrbit(_KEPLER_ORBIT):
     window holding ONE event tripped it.  Reported from the field on
     Skyfield 1.48 (issue #7, 2026-08-16), where it emptied three Sky page
     panels.  Skyfield 1.51 fixed propagate() to assign an explicit output
-    shape; on 1.51 and later the shape already matches and this override
-    changes nothing.
+    shape; on 1.51 and later the shape already matches and the repair
+    changes nothing.  Both the array path and the step's exact anchors go
+    through _exact, so the repair covers both.
     """
 
-    def _at(self, t: skyfield.timelib.Time) -> Tuple[Any, Any, Any, Any]:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Fixed from the orbit at construction; an element refresh builds
+        # a new orbit, so old anchors go with the old orbit.
+        seconds = comet_step_seconds(self.position_at_epoch.au,
+                                     self.velocity_at_epoch.au_per_d,
+                                     self.mu_au3_d2)
+        self._step_days: Optional[float] = (None if seconds is None
+                                            else seconds / 86400.0)
+        self._anchors: Dict[int, Tuple[float, Any, Any]] = {}
+
+    def _exact(self, t: skyfield.timelib.Time) -> Tuple[Any, Any, Any, Any]:
         position, velocity, gcrs_position, message = super()._at(t)
         shape = (3,) + numpy.shape(t.tt)
         if position.shape != shape:
             position = position.reshape(shape)
             velocity = velocity.reshape(shape)
         return position, velocity, gcrs_position, message
+
+    def _at(self, t: skyfield.timelib.Time) -> Tuple[Any, Any, Any, Any]:
+        step = self._step_days
+        tt = t.tt
+        if step is None or numpy.shape(tt) != ():
+            return self._exact(t)
+        tt = float(tt)
+        k = round(tt / step)
+        anchor = self._anchors.get(k)
+        if anchor is None:
+            ta = k * step
+            p, v, _, _ = self._exact(t.ts.tt_jd(ta))
+            anchors = self._anchors
+            if len(anchors) >= COMET_STEP_ANCHORS:
+                anchors.clear()
+            anchor = (ta, p, v)
+            anchors[k] = anchor
+        ta, p0, v0 = anchor
+        dt = tt - ta
+        r2 = float(p0 @ p0)
+        u = self.mu_au3_d2 / (r2 * math.sqrt(r2))
+        acceleration = -u * p0
+        jerk = -u * (v0 - 3.0 * float(p0 @ v0) / r2 * p0)
+        # New arrays every call: the caller sums into what it is given.
+        position = p0 + dt * (v0 + dt * (acceleration / 2.0 + dt * jerk / 6.0))
+        velocity = v0 + dt * (acceleration + dt * jerk / 2.0)
+        return position, velocity, None, None
 
 
 def normalize_comet_designation(text: Any) -> str:
@@ -1467,10 +1577,26 @@ EPHEMERIS_KEYS: Dict[str, str] = {
 # anchored to fixed instants (an analemma's weekly noons, a moon calendar's
 # days).  On overflow a pool is simply cleared: correctness never depends
 # on an entry being present.
+#
+# A third pool sits under _POS_CACHE: one Skyfield observation per body
+# and instant (_OBS_CACHE), so that different attributes of the same
+# body share it.  loopdata asks az, alt, earth_distance and mag of a body
+# every two-second packet, and each attribute used to observe the body
+# afresh: five observes per comet per packet, at 20-33 ms each.  The
+# observations are Skyfield position objects, about 2 KB each with their
+# Time once its rotations are computed (measured), so this pool is
+# smaller; a comet's entries also keep its orbit referenced, so after an
+# element refresh the old orbit lives until the pool clears (about every
+# 80 s under loopdata).  The float pools above it still collapse repeated
+# asks for the same attribute.  Sharing changes no value: every attribute
+# applies the same Skyfield calls to the same object, and none of those
+# calls mutates it.
 _DAY_CACHE: Dict[Tuple, Any] = {}
 _POS_CACHE: Dict[Tuple, Any] = {}
+_OBS_CACHE: Dict[Tuple, Any] = {}
 _DAY_CACHE_CAP = 4096
 _POS_CACHE_CAP = 16384
+_OBS_CACHE_CAP = 1024
 _MISS = object()
 
 # Rise/set cache keys quantize the effective horizon to this granularity.
@@ -1485,6 +1611,14 @@ _MISS = object()
 # drift flipped displayed minutes on boundary-straddling times -- seen on
 # the bambi5t/ella5t soak, 2026-07-08.)
 _HORIZON_QUANTUM_DEGREES = 0.002
+
+
+def distance_au(position: Any) -> float:
+    """An observation's distance in astronomical units, read exactly as
+    the distances were always read (radec's third value)."""
+    _, _, distance = position.radec()
+    au: float = distance.au
+    return au
 
 
 def _cached(cache: Dict[Tuple, Any], cap: int, key: Tuple,
@@ -1959,11 +2093,12 @@ class Sky():
         # same lazy contract as the satellites: nothing is read here.  The
         # one cached CometEls file is parsed on first use and re-parsed
         # when its mtime changes; Kepler vectors are memoized per
-        # designation and cleared on reparse.
+        # designation.  The file's mtime, its rows and the vectors built
+        # from them are ONE tuple, replaced whole on reparse, so a thread
+        # can never pair one file's vector with another file's mtime.
         self.comets: Dict[str, str] = comets or {}
         self.comet_dir: Optional[str] = comet_dir
-        self._comet_file: Tuple[Optional[float], Dict[str, CometRow]] = (None, {})
-        self._comet_vectors: Dict[str, Any] = {}
+        self._comet_state: Tuple[Optional[float], Dict[str, CometRow], Dict[str, Any]] = (None, {}, {})
         self._comet_usable: Dict[str, bool] = {}
         # Skyfield's constellation boundary map, loaded lazily on first
         # use by constellation_abbr_at (None: not yet tried; False: tried
@@ -2406,11 +2541,16 @@ class Sky():
             mtime = os.stat(self.comet_path()).st_mtime
         except OSError:
             return None
-        if self._comet_file[0] != mtime:
+        state = self._comet_state
+        if state[0] != mtime:
             wanted = set(self.comets.values())
             rows: Dict[str, CometRow] = {}
             try:
                 with open(self.comet_path(), 'rb') as f:
+                    # The mtime of the bytes actually read: the fetch
+                    # replaces the file atomically, so the open file is
+                    # one version, whatever the earlier stat saw.
+                    mtime = os.fstat(f.fileno()).st_mtime
                     parsed, bad = comet_rows(f.read())
             except (OSError, ValueError) as e:
                 log.error('comet_elements: could not read %s: %s'
@@ -2423,16 +2563,17 @@ class Sky():
                 if key in wanted:
                     log.error('comet_elements: could not parse the %s row in %s: %s'
                               % (key, self.comet_path(), error))
-            self._comet_file = (mtime, rows)
-            self._comet_vectors.clear()
-        row = self._comet_file[1].get(designation)
+            state = (mtime, rows, {})
+            self._comet_state = state
+        file_mtime, file_rows, vectors = state
+        row = file_rows.get(designation)
         if row is None:
             return None
-        vector = self._comet_vectors.get(designation)
+        vector = vectors.get(designation)
         if vector is None:
             vector = self._comet_vector(row)
-            self._comet_vectors[designation] = vector
-        return vector, row, mtime
+            vectors[designation] = vector
+        return vector, row, (mtime if file_mtime is None else file_mtime)
 
     def _comet_vector(self, row: CometRow) -> Any:
         """sun + the comet's Kepler orbit: skyfield.data.mpc.comet_orbit
@@ -2506,13 +2647,6 @@ class Sky():
         """Whether the ephemeris covers time_ts, with enough margin for
         the two-day search windows used by rise/set and visible."""
         return self.start_ts + 2 * 86400 <= time_ts <= self.end_ts - 2 * 86400
-
-    def distance_au(self, t: skyfield.timelib.Time, orb: skyfield.vectorlib.VectorSum,
-                    origin: Optional[skyfield.vectorlib.VectorSum] = None) -> float:
-        """Distance from origin (default: earth) to orb, in astronomical units."""
-        position = (origin if origin is not None else self.earth).at(t).observe(orb)
-        _, _, distance = position.radec()
-        return distance.au
 
     def get_moon_phase(self, ts: skyfield.timelib.Timescale, pkt_datetime: datetime) -> Tuple[float, float]:
         t: skyfield.timelib.Time = ts.from_datetime(pkt_datetime)
@@ -3507,6 +3641,19 @@ class SkyfieldAlmanacBinder:
         self.is_star = (not self.is_satellite and not self.is_comet
                         and heavenly_body not in almanac_type.sky.orbs)
         self.use_center = False
+        # A comet's (vector, row, mtime), looked up once per binder (see
+        # _comet()); _MISS until then.
+        self._comet_lookup: Any = _MISS
+
+    def _comet(self) -> Optional[Tuple[Any, CometRow, float]]:
+        """The comet's (vector, elements row, file mtime), looked up ONCE
+        for this binder's life -- one tag evaluation -- so every key,
+        orbit and magnitude parameter it uses comes from the same file
+        even if the fetch replaces the file mid-evaluation."""
+        if self._comet_lookup is _MISS:
+            self._comet_lookup = self.almanac_type.sky.comet_elements(self.heavenly_body)
+        lookup: Optional[Tuple[Any, CometRow, float]] = self._comet_lookup
+        return lookup
 
     def __call__(self, use_center: bool = False):
         self.use_center = use_center
@@ -3531,7 +3678,7 @@ class SkyfieldAlmanacBinder:
                 raise AttributeError(self.heavenly_body)
             return elements[0]
         if self.is_comet:
-            comet = sky.comet_elements(self.heavenly_body)
+            comet = self._comet()
             if comet is None:
                 raise AttributeError(self.heavenly_body)
             return comet[0]
@@ -3551,12 +3698,82 @@ class SkyfieldAlmanacBinder:
         row's perturbed epoch, deliberately: the epoch column can be
         blank -- most likely for the freshly-discovered comets users
         actually configure -- and a refresh can revise the orbit without
-        moving the epoch."""
+        moving the epoch.  The configured designation is folded in too:
+        the pools are module-wide and outlive a weewxd reload, so a tag
+        name pointed at another comet must not find the old comet's
+        answers under the same name and file mtime."""
         if not self.is_comet:
             return self.heavenly_body
-        comet = self.almanac_type.sky.comet_elements(self.heavenly_body)
+        comet = self._comet()
         mtime = comet[2] if comet is not None else 0.0
-        return '%s@%d' % (self.heavenly_body, int(mtime))
+        return '%s@%s@%d' % (self.heavenly_body,
+                             self.almanac_type.sky.comets[self.heavenly_body], int(mtime))
+
+    def _identity(self) -> Tuple[str, Any]:
+        """(cache_name, target_body()), both from the binder's one comet
+        lookup (see _comet())."""
+        return self.cache_name, self.target_body()
+
+    def _observation(self, kind: str, name: str, target: Any) -> Any:
+        """One Skyfield observation of target at the almanac's time,
+        shared through _OBS_CACHE by every attribute that needs it:
+          topo  -- observer.at(t).observe(target).apparent(): alt, az, ra,
+                   dec, ha, the parallactic angle, the constellation, the
+                   angular size, the moon's magnitude
+          geo   -- earth.at(t).observe(target), astrometric: the Earth
+                   distance, a_ra/a_dec, elong, the magnitudes
+          geo_app -- geo's apparent(): g_ra/g_dec, phase
+          helio -- sun.at(t).observe(target), astrometric: the Sun
+                   distance, hlong/hlat, the magnitudes' Sun distance
+        name is the target's cache identity (cache_name, or 'earth' for
+        the sun's heliocentric coordinates).  Only topo depends on the
+        observer's place; refraction is applied later, by altaz()."""
+        a = self.almanac
+        if kind == 'topo':
+            key: Tuple = (kind, name, a.time_ts, a.lat, a.lon, a.altitude)
+        else:
+            key = (kind, name, a.time_ts)
+        return _cached(_OBS_CACHE, _OBS_CACHE_CAP, key,
+                       lambda: self._observe(kind, name, target))
+
+    def _observe(self, kind: str, name: str, target: Any) -> Any:
+        sky = self.almanac_type.sky
+        t = self.almanac_type.skyfield_time(self.almanac.time_ts)
+        if kind == 'topo':
+            _, observer = self.almanac_type.location(self.almanac)
+            return observer.at(t).observe(target).apparent()
+        if kind == 'geo':
+            return sky.earth.at(t).observe(target)
+        if kind == 'geo_app':
+            return self._observation('geo', name, target).apparent()
+        if kind == 'helio':
+            return sky.sun.at(t).observe(target)
+        raise ValueError('_observe: unknown kind %r' % kind)
+
+    def _topocentric(self) -> Any:
+        """The body's topocentric apparent position (see _observation)."""
+        return self._observation('topo', *self._identity())
+
+    def _geocentric(self) -> Any:
+        """The body's geocentric astrometric position."""
+        return self._observation('geo', *self._identity())
+
+    def _geocentric_apparent(self) -> Any:
+        """The body's geocentric apparent position."""
+        return self._observation('geo_app', *self._identity())
+
+    def _heliocentric(self) -> Any:
+        """The body's heliocentric astrometric position."""
+        return self._observation('helio', *self._identity())
+
+    def _sun_geocentric(self) -> Any:
+        """The sun's geocentric astrometric position, shared with the
+        sun's own binder."""
+        return self._observation('geo', 'sun', self.almanac_type.sky.sun)
+
+    def _earth_heliocentric(self) -> Any:
+        """Earth seen from the sun: the sun's hlong/hlat (XEphem)."""
+        return self._observation('helio', 'earth', self.almanac_type.sky.earth)
 
     def start_of_day_ts(self) -> float:
         """Local midnight of the day containing the almanac's time."""
@@ -3720,14 +3937,13 @@ class SkyfieldAlmanacBinder:
         return _cached(_POS_CACHE, _POS_CACHE_CAP, key, self._geocentric_radec_degrees)
 
     def _geocentric_radec_degrees(self) -> Tuple[float, float]:
-        sky = self.almanac_type.sky
-        t = self.almanac_type.skyfield_time(self.almanac.time_ts)
         if self.is_satellite:
             # An EarthSatellite is already a geocentric vector; there is
             # no light-time iteration to observe() through.
+            t = self.almanac_type.skyfield_time(self.almanac.time_ts)
             ra, dec, _ = self.target_body().at(t).radec('date')
             return ra._degrees, dec.degrees
-        ra, dec, _ = sky.earth.at(t).observe(self.target_body()).apparent().radec('date')
+        ra, dec, _ = self._geocentric_apparent().radec('date')
         return ra._degrees, dec.degrees
 
     def compute_angle(self, attr: str) -> float:
@@ -3741,23 +3957,18 @@ class SkyfieldAlmanacBinder:
                        lambda: self._compute_angle(attr))
 
     def _compute_angle(self, attr: str) -> float:
-        sky = self.almanac_type.sky
-        orb = self.target_body()
-        t = self.almanac_type.skyfield_time(self.almanac.time_ts)
         if attr in ('az', 'alt'):
-            _, observer = self.almanac_type.location(self.almanac)
-            apparent = observer.at(t).observe(orb).apparent()
-            alt, az, _ = apparent.altaz(temperature_C=self.almanac.temperature,
-                                        pressure_mbar=self.almanac.pressure)
+            alt, az, _ = self._topocentric().altaz(
+                temperature_C=self.almanac.temperature,
+                pressure_mbar=self.almanac.pressure)
             return az.degrees if attr == 'az' else alt.degrees
         elif attr in ('ra', 'dec'):
             # Apparent topocentric right ascension/declination of date.
-            _, observer = self.almanac_type.location(self.almanac)
-            ra, dec, _ = observer.at(t).observe(orb).apparent().radec('date')
+            ra, dec, _ = self._topocentric().radec('date')
             return ra._degrees if attr == 'ra' else dec.degrees
         elif attr in ('a_ra', 'a_dec'):
             # Astrometric geocentric right ascension/declination (J2000).
-            ra, dec, _ = sky.earth.at(t).observe(orb).radec()
+            ra, dec, _ = self._geocentric().radec()
             return ra._degrees if attr == 'a_ra' else dec.degrees
         elif attr in ('g_ra', 'g_dec'):
             # Apparent geocentric right ascension/declination of date.
@@ -3768,8 +3979,7 @@ class SkyfieldAlmanacBinder:
             # of the meridian (rising toward transit), positive west -- the
             # standard convention.  PyEphem's ha is the same angle in radians,
             # usually wrapped to [0, 2*pi).
-            _, observer = self.almanac_type.location(self.almanac)
-            ha, _, _ = observer.at(t).observe(orb).apparent().hadec()
+            ha, _, _ = self._topocentric().hadec()
             return ha._degrees
         elif attr in ('hlong', 'hlat', 'hlon'):
             # Heliocentric ecliptic longitude/latitude.  For the sun itself
@@ -3778,13 +3988,13 @@ class SkyfieldAlmanacBinder:
             # For the moon this is its true heliocentric longitude, where
             # PyEphem reports the moon's GEOcentric ecliptic longitude.
             # hlon is PyEphem's own spelling of hlong.
-            target = sky.earth if self.heavenly_body == 'sun' else orb
-            lat, lon, _ = sky.sun.at(t).observe(target).frame_latlon(skyfield.framelib.ecliptic_frame)
+            helio = (self._earth_heliocentric() if self.heavenly_body == 'sun'
+                     else self._heliocentric())
+            lat, lon, _ = helio.frame_latlon(skyfield.framelib.ecliptic_frame)
             return lat.degrees if attr == 'hlat' else lon.degrees
         elif attr == 'elong':
             # Elongation (angular separation from the sun).
-            e = sky.earth.at(t)
-            return e.observe(orb).separation_from(e.observe(sky.sun)).degrees
+            return self._geocentric().separation_from(self._sun_geocentric()).degrees
         # Every key in FLOAT_ANGLES/VALUE_HELPER_ANGLES must have a branch
         # above; failing loudly here beats silently answering with the
         # wrong angle.
@@ -3808,40 +4018,37 @@ class SkyfieldAlmanacBinder:
     def _magnitude(self) -> float:
         sky = self.almanac_type.sky
         name = self.heavenly_body
-        t = self.almanac_type.skyfield_time(self.almanac.time_ts)
         if name == 'sun':
             # The sun's apparent magnitude is -26.74 at one astronomical unit.
-            return -26.74 + 5.0 * math.log10(sky.distance_au(t, sky.sun))
+            return -26.74 + 5.0 * math.log10(distance_au(self._geocentric()))
         elif name == 'moon':
             # Allen's approximation, plus a correction for the moon's
             # topocentric distance (385000 km is the mean).
-            _, observer = self.almanac_type.location(self.almanac)
-            apparent = observer.at(t).observe(sky.moon).apparent()
+            apparent = self._topocentric()
             phase_angle = abs(apparent.phase_angle(sky.sun).degrees)
             return (-12.73 + 0.026 * phase_angle + 4e-9 * phase_angle ** 4
                     + 5.0 * math.log10(apparent.distance().km / 385000.0))
         elif name == 'pluto':
             # Meeus, Astronomical Algorithms: m = -1.00 + 5 log10(r * delta).
-            return -1.0 + 5.0 * math.log10(sky.distance_au(t, sky.pluto, origin=sky.sun)
-                                           * sky.distance_au(t, sky.pluto))
+            return -1.0 + 5.0 * math.log10(distance_au(self._heliocentric())
+                                           * distance_au(self._geocentric()))
         elif self.is_comet:
             # The MPC total-magnitude formula, m = g + 5 log10(delta)
             # + 2.5 k log10(r), from the row's g/k parameters.  Comets
             # notoriously deviate from it -- outbursts, disintegrations --
             # so the docs carry the caveat.  A row without g/k serves no
             # magnitude at all, like a catalog star without one.
-            comet = sky.comet_elements(name)
+            comet = self._comet()
             if comet is None:
                 raise AttributeError('mag')
-            vector, row, _ = comet
+            row = comet[1]
             if row.g is None or row.k is None:
                 raise AttributeError('mag')
-            delta = sky.distance_au(t, vector)
-            r = sky.distance_au(t, vector, origin=sky.sun)
+            delta = distance_au(self._geocentric())
+            r = distance_au(self._heliocentric())
             return row.g + 5.0 * math.log10(delta) + 2.5 * row.k * math.log10(r)
         else:
-            return float(skyfield.magnitudelib.planetary_magnitude(
-                sky.earth.at(t).observe(sky.orbs[name])))
+            return float(skyfield.magnitudelib.planetary_magnitude(self._geocentric()))
 
     def angular_radius_radians(self) -> float:
         """Apparent (topocentric) angular radius of the body, in radians.
@@ -3849,9 +4056,7 @@ class SkyfieldAlmanacBinder:
         (a comet must not need elements to answer .size)."""
         if self.is_star or self.is_comet:
             return 0.0
-        _, observer = self.almanac_type.location(self.almanac)
-        t = self.almanac_type.skyfield_time(self.almanac.time_ts)
-        distance_km = observer.at(t).observe(self.target_body()).apparent().distance().km
+        distance_km = self._topocentric().distance().km
         return math.asin(BODY_RADIUS_KM[self.heavenly_body] / distance_km)
 
     def circumpolar_neverup(self) -> Tuple[bool, bool]:
@@ -3879,10 +4084,7 @@ class SkyfieldAlmanacBinder:
         return _cached(_POS_CACHE, _POS_CACHE_CAP, key, self._constellation_lookup)
 
     def _constellation_lookup(self) -> Optional[str]:
-        _, observer = self.almanac_type.location(self.almanac)
-        t = self.almanac_type.skyfield_time(self.almanac.time_ts)
-        position = observer.at(t).observe(self.target_body()).apparent()
-        return self.almanac_type.sky.constellation_abbr_at(position)
+        return self.almanac_type.sky.constellation_abbr_at(self._topocentric())
 
     def _parallactic_angle(self) -> float:
         """Parallactic angle of the body in radians.  Dispatched by _evaluate
@@ -3891,9 +4093,7 @@ class SkyfieldAlmanacBinder:
         value itself so .degrees works without Cheetah's autocall); the
         callable value keeps the explicit PyEphem-style call
         $almanac.venus.parallactic_angle() working."""
-        _, observer = self.almanac_type.location(self.almanac)
-        t = self.almanac_type.skyfield_time(self.almanac.time_ts)
-        ha, dec, _ = observer.at(t).observe(self.target_body()).apparent().hadec()
+        ha, dec, _ = self._topocentric().hadec()
         latitude = math.radians(self.almanac.lat)
         return math.atan2(math.sin(ha.radians),
                           math.tan(latitude) * math.cos(dec.radians)
@@ -4101,7 +4301,7 @@ class SkyfieldAlmanacBinder:
         # per-tag errors are both unacceptable there.
         if self.is_comet and attr not in ('name', 'label'):
             sky = self.almanac_type.sky
-            comet = sky.comet_elements(self.heavenly_body)
+            comet = self._comet()
             if attr in ('elements_epoch', 'elements_age'):
                 epoch_ts = comet[1].epoch_ts if comet is not None else None
                 if attr == 'elements_epoch':
@@ -4176,9 +4376,8 @@ class SkyfieldAlmanacBinder:
             sky = self.almanac_type.sky
             if self.is_star and not sky.stars[self.heavenly_body][0].parallax_mas:
                 return self.pyephem_fallback(attr)
-            t = self.almanac_type.skyfield_time(self.almanac.time_ts)
-            origin = sky.sun if attr == 'sun_distance' else None
-            return sky.distance_au(t, self.target_body(), origin=origin)
+            return distance_au(self._heliocentric() if attr == 'sun_distance'
+                               else self._geocentric())
         elif attr in ('distance', 'distance_from_sun'):
             # ValueHelper twins of the raw earth_distance/sun_distance
             # floats: the same AU value, served in
@@ -4195,9 +4394,8 @@ class SkyfieldAlmanacBinder:
             if self.is_star and not sky.stars[self.heavenly_body][0].parallax_mas:
                 au = None
             else:
-                t = self.almanac_type.skyfield_time(self.almanac.time_ts)
-                origin = sky.sun if attr == 'distance_from_sun' else None
-                au = sky.distance_au(t, self.target_body(), origin=origin)
+                au = distance_au(self._heliocentric() if attr == 'distance_from_sun'
+                                 else self._geocentric())
             return ValueHelper(ValueTuple(au, 'astronomical_unit', 'group_distance_astronomical'),
                                context='ephem_day',
                                formatter=self.almanac.formatter,
@@ -4211,9 +4409,8 @@ class SkyfieldAlmanacBinder:
             # yield a meaningless ~50).
             if self.heavenly_body == 'sun':
                 return 100.0
-            sky = self.almanac_type.sky
-            t = self.almanac_type.skyfield_time(self.almanac.time_ts)
-            return 100.0 * sky.earth.at(t).observe(self.target_body()).apparent().fraction_illuminated(sky.sun)
+            return 100.0 * self._geocentric_apparent().fraction_illuminated(
+                self.almanac_type.sky.sun)
         elif attr == 'size':
             # Apparent angular diameter in arcseconds.
             return math.degrees(2.0 * self.angular_radius_radians()) * 3600.0
@@ -4238,10 +4435,10 @@ class SkyfieldAlmanacBinder:
             # Hale-Bopp's says 1997 -- so consumers judge upcoming-ness
             # themselves (the Sky page's countdown chip shows it only
             # when it lies ahead within a year).
-            comet = self.almanac_type.sky.comet_elements(self.heavenly_body)
+            comet = self._comet()
             if comet is None:
-                # The gate normally serves N/A first; this covers the
-                # race of the cache file vanishing mid-evaluation.
+                # Unreachable: the gate above served N/A from this same
+                # lookup.  Kept so the row below is never read from None.
                 return self.almanac_type.time_value(self.almanac, None, 'ephem_year')
             row = comet[1]
             t = self.almanac_type.sky.ts.tt(row.peri_year, row.peri_month, row.peri_day)
@@ -4493,6 +4690,14 @@ class SkyfieldAlmanacBinder:
         geographic, observer = self.almanac_type.location(self.almanac)
         t = sky.ts.from_datetimes(
             [datetime.fromtimestamp(s, timezone.utc) for s in stamps])
+        # IAU 2000B nutation, as Skyfield's own almanac searches use: the
+        # full 2000A series was two thirds of a cold pass search.  It must
+        # be set before t is first used (Time caches its rotations).  A
+        # satellite's alt/az does not depend on the nutation model at all
+        # (it cancels between the satellite and the observer); the sun's
+        # altitude moves by under a milliarcsecond, so a window end can
+        # move by at most the search's own final bisection step.
+        t._nutation_angles_radians = skyfield.nutationlib.iau2000b_radians(t)
         alt, az, _ = (sat - geographic).at(t).altaz()
         sunlit = sat.at(t).is_sunlit(sky.planets)
         sun_alt, _, _ = observer.at(t).observe(sky.sun).apparent().altaz()

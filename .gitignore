@@ -170,9 +170,6 @@ cython_debug/
 # PyPI configuration file
 .pypirc
 
-# A user-installed full Hipparcos catalog (see README); never committed.
-
-# Claude Code project instructions and local settings; kept locally, not published.
 CLAUDE.md
 .claude/
 

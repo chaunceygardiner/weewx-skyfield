@@ -124,12 +124,18 @@ horizon (the cut-off Heavens-Above uses for its predictions) and the satellite a
 up, all at the same moment, for at least a minute.  The visible window's ends are found on a
 10-second grid and refined to about a tenth of a second, far finer than the orbital elements
 are good for.  The window's highest point can be well below the pass's `max_altitude`: a
-satellite often climbs into Earth's shadow before it culminates.
+satellite often climbs into Earth's shadow before it culminates.  The search uses the IAU
+2000B nutation series, as Skyfield's own almanac searches do; a satellite's altitude and
+azimuth do not depend on the nutation model at all, and the sun's altitude moves by under a
+milliarcsecond, so a window's ends can move by no more than that tenth of a second.
 
 **Comets** are propagated as unperturbed two-body orbits — where-do-I-look accuracy, not
 ephemeris-grade positions far from the elements' epoch.  The routine refresh keeps the epoch
 current.  Unlike satellite elements there is no age cutoff, because two-body comet elements
-degrade gracefully over months rather than days.
+degrade gracefully over months rather than days.  A comet's position at one instant is
+stepped from an exact two-body position no more than about 17 minutes away (much less for a comet that
+passes close to the sun), and differs from the exact two-body answer by under a meter;
+rise, set and transit searches use the exact answer.
 
 **Comet magnitudes** come from the MPC's published g/k parameters via the standard formula
 m = g + 5·log₁₀(Δ) + 2.5·k·log₁₀(r).  Comets are notorious for deviating from it: outbursts

@@ -36,10 +36,16 @@ later — see [Translations](i18n.md#how-it-works).
    sudo apt install python3-skyfield
    ```
 
-   `apt show python3-skyfield` reports the version; Debian 12 "bookworm" ships 1.45, which is
-   too old — use pip in that case.  On an older Skyfield the install stops and says why; if
-   Skyfield is downgraded afterwards, the extension logs an error and leaves the built-in
-   almanac in place.
+   `apt show python3-skyfield` reports the version.  Debian 12 "bookworm" ships 1.45, which is
+   too old, so on bookworm use pip in place of the `apt` command above:
+
+   ```
+   sudo apt install python3-pip python3-numpy python3-sgp4
+   sudo pip3 install --break-system-packages 'skyfield>=1.49'
+   ```
+
+   On an older Skyfield the install stops and says why; if Skyfield is downgraded afterwards,
+   the extension logs an error and leaves the built-in almanac in place.
 
 2. Download the latest release, `weewx-skyfield.zip`, from the
    [weewx-skyfield GitHub repository](https://github.com/chaunceygardiner/weewx-skyfield).
@@ -116,7 +122,11 @@ pip install --upgrade skyfield
 
 For a Debian package install, `apt` serves the distribution's version, which lags the Skyfield
 release (Debian 12 ships 1.45, well below the minimum).  Where the packaged version is too
-old, install with pip as described above instead.
+old, upgrade with pip instead, then restart WeeWX:
+
+```
+sudo pip3 install --break-system-packages --upgrade skyfield
+```
 
 ## Configuration
 

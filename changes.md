@@ -1,5 +1,23 @@
 # weewx-skyfield change history
 
+## 2.x (in progress)
+- Live positions are faster.  A body's position at an instant is now
+  computed once and shared by all of its tags, where each tag (`alt`,
+  `az`, `earth_distance`, `mag`, ...) used to compute it afresh.  No value
+  changes.  With weewx-loopdata, which asks these tags every loop packet,
+  the Celestial skin's fields went from about 340 ms a packet to about
+  60 ms on a Raspberry Pi 5.
+- Comet positions are much faster.  A comet's position at one instant is
+  now stepped from an exact orbital position about 17 minutes away at most
+  instead of being computed from perihelion each time; the difference is
+  under a meter.  Rise, set and transit searches still use the exact
+  computation.
+- Satellite pass searches are about three times faster.  They now use the
+  shorter IAU 2000B nutation series, as Skyfield's own almanac searches
+  do.  A satellite's altitude and azimuth are unaffected, and a visible window's start
+  or end can move by no more than the search's own precision (under a
+  tenth of a second).
+
 ## 2.12 (2026/10/26)
 - A satellite pass now counts as visible only if you can actually see it:
   for at least a minute, the satellite must be sunlit, the sun at least 6°
