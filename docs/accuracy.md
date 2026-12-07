@@ -135,7 +135,12 @@ current.  Unlike satellite elements there is no age cutoff, because two-body com
 degrade gracefully over months rather than days.  A comet's position at one instant is
 stepped from an exact two-body position no more than about 17 minutes away (much less for a comet that
 passes close to the sun), and differs from the exact two-body answer by under a meter;
-rise, set and transit searches use the exact answer.
+rise, set and transit searches use the exact answer.  On the day of a comet's perihelion, a
+rise, set or transit time can rarely come out wrong in Skyfield 1.55 and earlier: when a
+search's times include one within a few seconds of perihelion, Skyfield can get the others
+wrong ([skyfield issue #1163](https://github.com/skyfielders/python-skyfield/issues/1163),
+fix submitted as [pull request #1162](https://github.com/skyfielders/python-skyfield/pull/1162)).
+A comet's position at one instant is unaffected.
 
 **Comet magnitudes** come from the MPC's published g/k parameters via the standard formula
 m = g + 5·log₁₀(Δ) + 2.5·k·log₁₀(r).  Comets are notorious for deviating from it: outbursts

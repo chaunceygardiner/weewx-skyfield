@@ -1,5 +1,10 @@
 # weewx-skyfield change history
 
+## 2.x (in progress)
+- The manual's Accuracy page notes a Skyfield bug that can, rarely, give
+  a wrong rise, set or transit time for a comet on the day of its
+  perihelion, with links to the Skyfield issue and the submitted fix.
+
 ## 2.12.1 (2026/12/07)
 - Live positions are faster.  A body's position at an instant is now
   computed once and shared by all of its tags, where each tag (`alt`,
