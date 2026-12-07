@@ -1,6 +1,6 @@
 # weewx-skyfield change history
 
-## 2.x (in progress)
+## 2.12.1 (2026/12/07)
 - Live positions are faster.  A body's position at an instant is now
   computed once and shared by all of its tags, where each tag (`alt`,
   `az`, `earth_distance`, `mag`, ...) used to compute it afresh.  No value
@@ -14,9 +14,11 @@
   computation.
 - Satellite pass searches are about three times faster.  They now use the
   shorter IAU 2000B nutation series, as Skyfield's own almanac searches
-  do.  A satellite's altitude and azimuth are unaffected, and a visible window's start
-  or end can move by no more than the search's own precision (under a
-  tenth of a second).
+  do.  A satellite's altitude and azimuth are unaffected, and a visible
+  window's start or end can move by no more than the search's own
+  precision (under a tenth of a second).
+- The manual gives the pip commands for Debian 12 "bookworm", whose
+  packaged Skyfield is too old, for both installing and upgrading.
 
 ## 2.12 (2026/10/26)
 - A satellite pass now counts as visible only if you can actually see it:
